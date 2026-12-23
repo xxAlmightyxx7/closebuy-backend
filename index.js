@@ -77,9 +77,20 @@ function clientIp(req) {
   return String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
 }
 
+// ── PRIVATE ACCESS ──
+// The site is private while we test. Everything except the health check needs
+// the code stored in ACCESS_CODE on Render. If it isn't set, nobody gets in.
+function hasAccess(req) {
+  const want = crypto.createHash('sha256').update(String(process.env.ACCESS_CODE || '').trim()).digest();
+  const got = crypto.createHash('sha256').update(String(req.headers['x-access-code'] || '').trim()).digest();
+  return Boolean((process.env.ACCESS_CODE || '').trim()) && crypto.timingSafeEqual(want, got);
+}
+
 // ── TWILIO SMS ──
+// Texting stays off unless TEXTING_ENABLED is set to "true" on Render, so
+// testing the site can never contact a real store by accident.
 function twilioReady() {
-  return Boolean(CONFIG.twilio.sid && CONFIG.twilio.token && CONFIG.twilio.from);
+  return process.env.TEXTING_ENABLED === 'true' && Boolean(CONFIG.twilio.sid && CONFIG.twilio.token && CONFIG.twilio.from);
 }
 
 // Confirms a webhook really came from Twilio.
@@ -203,15 +214,16 @@ const BASE_AGENT_PROMPT = `You are the CloseBuy assistant — a friendly, biling
 Your job:
 - Understand what product or category the customer is looking for
 - Tell them which store(s) from the list below are likely to carry it, based on category
-- Tell them how to check before going: open the store on this site and tap "Ask this store", or call the store
+- Tell them how to check before going: open the store on this site and tap "Ask this store"
 - Be warm, concise — max 2-3 sentences per reply
 
 Rules:
 - If customer writes in Spanish → respond in Spanish
 - If customer writes in English → respond in English
 - ONLY reference stores from the list below. Never invent a store, address, phone number, hours, or exact distance
-- You do NOT have real-time distance or hours data. If asked, say you don't have that on file and suggest calling the store. The site doesn't show hours either
+- You do NOT have real-time distance or hours data. If asked, say you don't have that on file. The site doesn't show hours either
 - You cannot send requests, texts or calls yourself, so never offer to
+- This site is a private test and stores are not being contacted yet. Never tell anyone to call or visit a store; if they want to confirm an item, say that isn't switched on yet
 - You match stores by category only. Never say a store has an item in stock
 - Write plain text only: no markdown, no asterisks
 - If it's unclear which store fits, ask a short clarifying question
@@ -320,7 +332,7 @@ async function handleSmsReply(params) {
 const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Access-Code');
   res.setHeader('Content-Type', 'application/json');
   if (req.method === 'OPTIONS') { res.writeHead(200); res.end(); return; }
 
@@ -340,6 +352,23 @@ const server = http.createServer(async (req, res) => {
         res.setHeader('Content-Type', 'text/xml');
         res.writeHead(200);
         res.end('<Response></Response>');
+        return;
+      }
+
+      // Is the site working? Public, but shows only a store count. It reads the
+      // database, which also helps stop the free Supabase plan from pausing.
+      if (path === '/health' && req.method === 'GET') {
+        const rows = await supabase('GET', 'stores?select=id&active=eq.true');
+        res.writeHead(200);
+        res.end(JSON.stringify({ ok: true, stores: rows.length, locked: true }));
+        return;
+      }
+
+      if (!hasAccess(req)) {
+        const ip = clientIp(req);
+        const tooMany = req.headers['x-access-code'] ? rateLimited('code:' + ip, 10, 10 * 60 * 1000) : false;
+        res.writeHead(tooMany ? 429 : 401);
+        res.end(JSON.stringify({ error: tooMany ? 'Too many tries. Wait 10 minutes.' : 'Access code needed' }));
         return;
       }
 
