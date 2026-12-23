@@ -242,9 +242,9 @@ async function handleChat(sessionId, userMessage) {
 
   let storeListText = '(store list temporarily unavailable — tell the customer to check the site directly)';
   try {
-    const stores = await supabase('GET', 'stores?select=name,category,city,language&order=priority_rank.asc&active=eq.true');
+    const stores = await supabase('GET', 'stores?select=name,category,city,language,cuisines&order=priority_rank.asc&active=eq.true');
     if (Array.isArray(stores) && stores.length) {
-      storeListText = stores.map(s => `- ${s.name} — ${s.category}, ${s.city}, ${s.language || 'English'}`).join('\n');
+      storeListText = stores.map(s => `- ${s.name} — ${s.category}, ${s.city}, ${(s.cuisines || []).join('/') || s.language || 'English'}`).join('\n');
     }
   } catch (e) {
     console.error('handleChat: failed to load store list for prompt', e.message);
@@ -412,7 +412,7 @@ const server = http.createServer(async (req, res) => {
 
       // Get stores (public fields only; notes and scores stay private)
       if (path === '/stores' && req.method === 'GET') {
-        const stores = await supabase('GET', 'stores?select=id,name,city,address,category,language,phone,lat,lng&order=priority_rank.asc&active=eq.true');
+        const stores = await supabase('GET', 'stores?select=id,name,city,address,category,language,phone,lat,lng,cuisines,hours,hours_from,hours_checked&order=priority_rank.asc&active=eq.true');
         res.writeHead(200);
         res.end(JSON.stringify(stores));
         return;
@@ -433,7 +433,7 @@ const server = http.createServer(async (req, res) => {
 
       // Brand-name products shown on each product page
       if (path === '/items' && req.method === 'GET') {
-        const items = await supabase('GET', 'catalog_items?select=id,type,brand,name,size,description,image_url,image_credit,image_source&order=type.asc,sort.asc');
+        const items = await supabase('GET', 'catalog_items?select=id,type,brand,name,size,description,description_es,cuisines,image_url,image_credit,image_source&order=type.asc,sort.asc');
         res.writeHead(200);
         res.end(JSON.stringify(items));
         return;
