@@ -1,5 +1,6 @@
 const http = require('http');
 const https = require('https');
+const crypto = require('crypto');
 const { URL } = require('url');
 
 // ── CREDENTIALS (from environment variables) ──
@@ -37,7 +38,13 @@ async function supabase(method, path, body) {
     const req = https.request(opts, res => {
       let data = '';
       res.on('data', d => data += d);
-      res.on('end', () => { try { resolve(JSON.parse(data)); } catch { resolve(data); } });
+      res.on('end', () => {
+        if (res.statusCode >= 400) {
+          reject(new Error(`Supabase ${method} ${path.split('?')[0]} failed (${res.statusCode}): ${data.slice(0, 300)}`));
+          return;
+        }
+        try { resolve(JSON.parse(data)); } catch { resolve(data); }
+      });
     });
     req.on('error', reject);
     if (bodyStr) req.write(bodyStr);
@@ -45,7 +52,47 @@ async function supabase(method, path, body) {
   });
 }
 
+// ── PHONE NUMBERS ──
+// Stores are saved in mixed formats ("(847) 963-0861", "+1 847-788-1000").
+// Twilio always uses "+18479630861", so everything is converted to that.
+function toE164(phone) {
+  const digits = String(phone || '').replace(/\D/g, '');
+  if (digits.length === 10) return '+1' + digits;
+  if (digits.length === 11 && digits[0] === '1') return '+' + digits;
+  return null;
+}
+
+// ── RATE LIMITS ── (in memory; resets when the server restarts)
+const hits = new Map();
+function rateLimited(key, max, windowMs) {
+  const now = Date.now();
+  if (hits.size > 5000) hits.clear();
+  const recent = (hits.get(key) || []).filter(t => now - t < windowMs);
+  if (recent.length >= max) { hits.set(key, recent); return true; }
+  recent.push(now);
+  hits.set(key, recent);
+  return false;
+}
+function clientIp(req) {
+  return String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+}
+
 // ── TWILIO SMS ──
+function twilioReady() {
+  return Boolean(CONFIG.twilio.sid && CONFIG.twilio.token && CONFIG.twilio.from);
+}
+
+// Confirms a webhook really came from Twilio.
+// https://www.twilio.com/docs/usage/security#validating-requests
+function validTwilioSignature(req, params) {
+  if (!CONFIG.twilio.token) return false;
+  const fullUrl = 'https://' + req.headers.host + req.url;
+  const payload = fullUrl + Object.keys(params).sort().map(k => k + params[k]).join('');
+  const expected = Buffer.from(crypto.createHmac('sha1', CONFIG.twilio.token).update(payload, 'utf8').digest('base64'));
+  const given = Buffer.from(String(req.headers['x-twilio-signature'] || ''));
+  return expected.length === given.length && crypto.timingSafeEqual(expected, given);
+}
+
 async function sendSMS(to, body) {
   return new Promise((resolve, reject) => {
     const params = new URLSearchParams({ To: to, From: CONFIG.twilio.from, Body: body });
@@ -64,7 +111,10 @@ async function sendSMS(to, body) {
     const req = https.request(opts, res => {
       let data = '';
       res.on('data', d => data += d);
-      res.on('end', () => resolve(JSON.parse(data)));
+      res.on('end', () => {
+        if (res.statusCode >= 400) { reject(new Error(`Twilio returned ${res.statusCode}: ${data.slice(0, 300)}`)); return; }
+        resolve(data);
+      });
     });
     req.on('error', reject);
     req.write(paramStr);
@@ -202,31 +252,63 @@ async function handleChat(sessionId, userMessage) {
 }
 
 // ── REQUEST HANDLER ──
-async function handleRequest(requestId, productName, storeId, storeName, storePhone, customerSession) {
+// The store's name and phone come from our own database, never from the
+// browser. Otherwise anyone could make this text any number they like.
+async function handleRequest({ requestId, productName, storeId, customerSession }) {
+  const product = String(productName || '')
+    .replace(/https?:\/\/\S+|www\.\S+/gi, '').replace(/\s+/g, ' ').trim().slice(0, 200);
+  if (!product || !storeId) return { status: 400, body: { error: 'productName and storeId required' } };
+
+  const found = await supabase('GET', `stores?select=id,name,phone&active=eq.true&id=eq.${encodeURIComponent(storeId)}`);
+  const store = Array.isArray(found) ? found[0] : null;
+  if (!store) return { status: 404, body: { error: 'Store not found' } };
+
+  const id = /^req-[a-z0-9]{6,40}$/.test(requestId || '') ? requestId : 'req-' + crypto.randomBytes(8).toString('hex');
+  const phone = toE164(store.phone);
+
   await supabase('POST', 'requests', {
-    id: requestId, product: productName,
-    store_id: storeId, store_name: storeName,
-    store_phone: storePhone, customer_session: customerSession,
+    id, product,
+    store_id: store.id, store_name: store.name,
+    store_phone: phone, customer_session: String(customerSession || '').slice(0, 100),
     status: 'pending', created_at: new Date().toISOString()
   });
 
-  if (storePhone) {
+  let texted = false;
+  if (phone && twilioReady() && !rateLimited('store:' + store.id, 6, 60 * 60 * 1000)) {
     try {
-      await sendSMS(storePhone, `CloseBuy: Someone nearby is looking for "${productName}". Do you have it? Reply YES or NO.`);
-      console.log(`SMS sent to ${storeName}`);
-    } catch (e) { console.log('SMS error:', e.message); }
+      await sendSMS(phone, `CloseBuy: Someone nearby is looking for "${product}". Do you have it? Reply YES or NO.`);
+      texted = true;
+      console.log(`SMS sent to ${store.name}`);
+    } catch (e) { console.error('SMS error:', e.message); }
   }
 
-  // Auto-escalate after 8 minutes
-  setTimeout(async () => {
-    const reqs = await supabase('GET', `requests?id=eq.${requestId}`);
-    if (Array.isArray(reqs) && reqs[0]?.status === 'pending') {
-      await supabase('PATCH', `requests?id=eq.${requestId}`, { status: 'escalated' });
-      console.log(`Escalated request ${requestId} — no reply from ${storeName}`);
-    }
-  }, 8 * 60 * 1000);
+  // Auto-escalate after 8 minutes, only when the store was actually asked
+  if (texted) {
+    setTimeout(async () => {
+      try {
+        await supabase('PATCH', `requests?id=eq.${id}&status=eq.pending`, { status: 'escalated' });
+      } catch (e) { console.error('Escalation error:', e.message); }
+    }, 8 * 60 * 1000);
+  }
 
-  return { success: true, message: `Request sent to ${storeName}` };
+  return { status: 200, body: { success: true, texted, message: texted ? `Request sent to ${store.name}` : `Request logged for ${store.name}` } };
+}
+
+// ── STORE REPLY HANDLER ──
+async function handleSmsReply(params) {
+  const from = toE164(params.From);
+  const word = (params.Body || '').trim().toUpperCase().split(/[^A-ZÍ]+/)[0];
+  const yes = ['YES', 'SI', 'SÍ', 'Y'].includes(word);
+  const no = ['NO', 'N'].includes(word);
+  if (!from || (!yes && !no)) { console.log('SMS reply not understood'); return; }
+
+  // Late replies still count, so escalated requests are matched too.
+  const reqs = await supabase('GET', `requests?store_phone=eq.${encodeURIComponent(from)}&status=in.(pending,escalated)&order=created_at.desc&limit=1`);
+  if (!Array.isArray(reqs) || !reqs[0]) { console.log('SMS reply with no open request'); return; }
+  await supabase('PATCH', `requests?id=eq.${encodeURIComponent(reqs[0].id)}`, {
+    status: yes ? 'confirmed' : 'declined', store_reply: yes ? 'yes' : 'no', replied_at: new Date().toISOString()
+  });
+  console.log(`Store replied ${yes ? 'yes' : 'no'}: ${reqs[0].store_name}`);
 }
 
 // ── HTTP SERVER ──
@@ -238,12 +320,28 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') { res.writeHead(200); res.end(); return; }
 
   let body = '';
-  req.on('data', d => body += d);
+  req.on('data', d => { body += d; if (body.length > 100000) req.destroy(); });
   req.on('end', async () => {
     try {
       const url = new URL(req.url, 'http://localhost');
       const path = url.pathname;
-      const data = body ? JSON.parse(body) : {};
+
+      // SMS reply from store owner (Twilio webhook). Twilio sends form data,
+      // not JSON, so this is handled before the JSON parsing below.
+      if (path === '/sms-reply' && req.method === 'POST') {
+        const params = Object.fromEntries(new URLSearchParams(body));
+        if (!validTwilioSignature(req, params)) { res.writeHead(403); res.end(JSON.stringify({ error: 'Invalid signature' })); return; }
+        await handleSmsReply(params);
+        res.setHeader('Content-Type', 'text/xml');
+        res.writeHead(200);
+        res.end('<Response></Response>');
+        return;
+      }
+
+      let data = {};
+      if (body) {
+        try { data = JSON.parse(body); } catch { res.writeHead(400); res.end(JSON.stringify({ error: 'Invalid JSON' })); return; }
+      }
 
       // Health check
       if (path === '/' && req.method === 'GET') {
@@ -255,6 +353,7 @@ const server = http.createServer(async (req, res) => {
       // Chat
       if (path === '/chat' && req.method === 'POST') {
         const { sessionId, message } = data;
+        if (rateLimited('chat:' + clientIp(req), 30, 10 * 60 * 1000)) { res.writeHead(429); res.end(JSON.stringify({ error: 'Too many messages. Try again in a few minutes.' })); return; }
         if (!sessionId || !message) { res.writeHead(400); res.end(JSON.stringify({ error: 'sessionId and message required' })); return; }
         try {
           const reply = await handleChat(sessionId, message);
@@ -270,16 +369,16 @@ const server = http.createServer(async (req, res) => {
 
       // Availability request
       if (path === '/request' && req.method === 'POST') {
-        const { requestId, productName, storeId, storeName, storePhone, customerSession } = data;
-        const result = await handleRequest(requestId, productName, storeId, storeName, storePhone, customerSession);
-        res.writeHead(200);
-        res.end(JSON.stringify(result));
+        if (rateLimited('req:' + clientIp(req), 15, 10 * 60 * 1000)) { res.writeHead(429); res.end(JSON.stringify({ error: 'Too many requests. Try again in a few minutes.' })); return; }
+        const result = await handleRequest(data);
+        res.writeHead(result.status);
+        res.end(JSON.stringify(result.body));
         return;
       }
 
-      // Get stores
+      // Get stores (public fields only; notes and scores stay private)
       if (path === '/stores' && req.method === 'GET') {
-        const stores = await supabase('GET', 'stores?order=priority_rank.asc&active=eq.true');
+        const stores = await supabase('GET', 'stores?select=id,name,city,address,category,language,phone,lat,lng&order=priority_rank.asc&active=eq.true');
         res.writeHead(200);
         res.end(JSON.stringify(stores));
         return;
@@ -290,32 +389,11 @@ const server = http.createServer(async (req, res) => {
         const cat = url.searchParams.get('cat');
         const q = url.searchParams.get('q');
         let endpoint = 'products?order=name.asc';
-        if (cat && cat !== 'all') endpoint += `&category=eq.${cat}`;
+        if (cat && cat !== 'all') endpoint += `&category=eq.${encodeURIComponent(cat)}`;
         if (q) endpoint += `&name=ilike.*${encodeURIComponent(q)}*`;
         const products = await supabase('GET', endpoint);
         res.writeHead(200);
         res.end(JSON.stringify(products));
-        return;
-      }
-
-      // SMS reply from store owner (Twilio webhook)
-      if (path === '/sms-reply' && req.method === 'POST') {
-        const reply = (data.Body || '').trim().toUpperCase();
-        const from = data.From;
-        if (['YES','SI','SÍ','Y'].includes(reply)) {
-          const reqs = await supabase('GET', `requests?store_phone=eq.${encodeURIComponent(from)}&status=eq.pending&order=created_at.desc&limit=1`);
-          if (Array.isArray(reqs) && reqs[0]) {
-            await supabase('PATCH', `requests?id=eq.${reqs[0].id}`, { status: 'confirmed', store_reply: 'yes', replied_at: new Date().toISOString() });
-            console.log(`Store ${from} confirmed: ${reqs[0].product}`);
-          }
-        } else if (['NO','N'].includes(reply)) {
-          const reqs = await supabase('GET', `requests?store_phone=eq.${encodeURIComponent(from)}&status=eq.pending&order=created_at.desc&limit=1`);
-          if (Array.isArray(reqs) && reqs[0]) {
-            await supabase('PATCH', `requests?id=eq.${reqs[0].id}`, { status: 'declined', store_reply: 'no', replied_at: new Date().toISOString() });
-          }
-        }
-        res.writeHead(200);
-        res.end(JSON.stringify({ received: true }));
         return;
       }
 
@@ -325,7 +403,7 @@ const server = http.createServer(async (req, res) => {
     } catch (err) {
       console.error('Server error:', err);
       res.writeHead(500);
-      res.end(JSON.stringify({ error: err.message }));
+      res.end(JSON.stringify({ error: 'Server error' }));
     }
   });
 });
