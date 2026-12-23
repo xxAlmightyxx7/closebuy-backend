@@ -422,12 +422,20 @@ const server = http.createServer(async (req, res) => {
       if (path === '/products' && req.method === 'GET') {
         const cat = url.searchParams.get('cat');
         const q = url.searchParams.get('q');
-        let endpoint = 'products?order=name.asc';
+        let endpoint = 'products?hidden=eq.false&order=name.asc';
         if (cat && cat !== 'all') endpoint += `&category=eq.${encodeURIComponent(cat)}`;
         if (q) endpoint += `&name=ilike.*${encodeURIComponent(q)}*`;
         const products = await supabase('GET', endpoint);
         res.writeHead(200);
         res.end(JSON.stringify(products));
+        return;
+      }
+
+      // Brand-name products shown on each product page
+      if (path === '/items' && req.method === 'GET') {
+        const items = await supabase('GET', 'catalog_items?select=id,type,brand,name,size,description,image_url,image_credit,image_source&order=type.asc,sort.asc');
+        res.writeHead(200);
+        res.end(JSON.stringify(items));
         return;
       }
 
