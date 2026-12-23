@@ -134,8 +134,9 @@ async function claudeAgent(systemPrompt, messages) {
     }
 
     const body = JSON.stringify({
-      model: 'claude-sonnet-4-5',
-      max_tokens: 1000,
+      // Models get retired; check platform.claude.com/docs/en/about-claude/model-deprecations
+      model: 'claude-haiku-5-5',
+      max_tokens: 2000,
       system: systemPrompt,
       messages
     });
@@ -171,7 +172,8 @@ async function claudeAgent(systemPrompt, messages) {
           return;
         }
 
-        const text = parsed.content?.[0]?.text;
+        // Newer models can put "thinking" blocks first, so pick out the text.
+        const text = (parsed.content || []).filter(b => b.type === 'text').map(b => b.text).join('').trim();
         if (!text) {
           console.error('claudeAgent: no text in Claude response', parsed);
           reject(new Error('Claude API response had no text content'));
