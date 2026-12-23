@@ -268,10 +268,64 @@ async function handleChat(sessionId, userMessage) {
   return reply;
 }
 
+// ── STOCK, USAGE AND TRENDING ──
+const STOCK_DAYS = 14; // older confirmations no longer count
+const POPULAR_MIN = 5; // different devices needed before a product shows as popular
+const daysAgo = n => new Date(Date.now() - n * 24 * 60 * 60 * 1000).toISOString();
+const short = (v, n) => { const t = String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, n); return t || null; };
+const isUuid = v => /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(String(v || ''));
+function cleanTypes(types) {
+  const list = Array.isArray(types) ? types.map(t => short(t, 60)).filter(Boolean).slice(0, 20) : [];
+  return list.length ? [...new Set(list)] : null;
+}
+
+// Product types we know, and which of them are health items.
+let typeCache = { at: 0, known: new Set(), health: new Set() };
+async function knownTypes() {
+  if (Date.now() - typeCache.at > 10 * 60 * 1000) {
+    const rows = await supabase('GET', 'products?select=name,department&hidden=eq.false');
+    typeCache = {
+      at: Date.now(), known: new Set(rows.map(r => r.name)),
+      health: new Set(rows.filter(r => ['Medicine', 'Vitamins', 'Baby Care'].includes(r.department) || r.name === 'Pads & Tampons').map(r => r.name)),
+    };
+  }
+  return typeCache;
+}
+
+const EVENT_KINDS = ['search', 'view', 'add', 'ask', 'directions', 'found', 'notfound', 'notgone'];
+async function saveEvent(data) {
+  if (!EVENT_KINDS.includes(data.kind)) return false;
+  const { known, health } = await knownTypes();
+  const type = known.has(data.type) ? data.type : null;
+  const storeId = isUuid(data.storeId) ? data.storeId : null;
+  // Search text and health items are never tied to a device.
+  const anonymous = data.kind === 'search' || (data.type && !type) || health.has(type);
+  await supabase('POST', 'events', {
+    kind: data.kind, type, item: type ? short(data.item, 100) : null,
+    query: data.kind === 'search' ? short(String(data.query || '').replace(/\S*@\S*|\d{5,}/g, ''), 60) : null,
+    device: !anonymous && /^d-[a-z0-9]{10,40}$/.test(data.device || '') ? data.device : null,
+    store_id: storeId, town: short(data.town, 40), lang: data.lang === 'es' ? 'es' : 'en',
+  });
+  if (type && storeId && (data.kind === 'found' || data.kind === 'notfound')) {
+    await supabase('POST', 'store_stock', { store_id: storeId, type, item: short(data.item, 100), in_stock: data.kind === 'found', source: 'shopper' });
+  }
+  return true;
+}
+
+async function whatsHot() {
+  const today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Chicago' });
+  const picks = await supabase('GET', `picks?select=type,kind,reason,reason_es,source&starts=lte.${today}&ends=gte.${today}&order=sort.asc`);
+  const rows = await supabase('GET', `events?select=type,device&kind=in.(view,add,ask)&type=not.is.null&device=not.is.null&at=gte.${daysAgo(14)}&order=at.desc&limit=5000`);
+  const people = {};
+  for (const r of rows) (people[r.type] ||= new Set()).add(r.device);
+  const popular = Object.entries(people).filter(([, d]) => d.size >= POPULAR_MIN).sort((a, b) => b[1].size - a[1].size).slice(0, 12).map(([type]) => type);
+  return { picks, popular };
+}
+
 // ── REQUEST HANDLER ──
 // The store's name and phone come from our own database, never from the
 // browser. Otherwise anyone could make this text any number they like.
-async function handleRequest({ requestId, productName, storeId, customerSession }) {
+async function handleRequest({ requestId, productName, types, storeId, customerSession }) {
   const product = String(productName || '')
     .replace(/https?:\/\/\S+|www\.\S+/gi, '').replace(/\s+/g, ' ').trim().slice(0, 200);
   if (!product || !storeId) return { status: 400, body: { error: 'productName and storeId required' } };
@@ -287,7 +341,7 @@ async function handleRequest({ requestId, productName, storeId, customerSession 
     id, product,
     store_id: store.id, store_name: store.name,
     store_phone: phone, customer_session: String(customerSession || '').slice(0, 100),
-    status: 'pending', created_at: new Date().toISOString()
+    types: cleanTypes(types), status: 'pending', created_at: new Date().toISOString()
   });
 
   let texted = false;
@@ -326,6 +380,11 @@ async function handleSmsReply(params) {
     status: yes ? 'confirmed' : 'declined', store_reply: yes ? 'yes' : 'no', replied_at: new Date().toISOString()
   });
   console.log(`Store replied ${yes ? 'yes' : 'no'}: ${reqs[0].store_name}`);
+  // One product asked about means the answer is about that product. With
+  // several, a single YES or NO doesn't say which, so nothing is recorded.
+  if (reqs[0].types?.length === 1) {
+    await supabase('POST', 'store_stock', { store_id: reqs[0].store_id, type: reqs[0].types[0], in_stock: yes, source: 'store' });
+  }
 }
 
 // ── HTTP SERVER ──
@@ -403,10 +462,35 @@ const server = http.createServer(async (req, res) => {
 
       // Availability request
       if (path === '/request' && req.method === 'POST') {
-        if (rateLimited('req:' + clientIp(req), 15, 10 * 60 * 1000)) { res.writeHead(429); res.end(JSON.stringify({ error: 'Too many requests. Try again in a few minutes.' })); return; }
+        if (rateLimited('req:' + clientIp(req), 40, 10 * 60 * 1000)) { res.writeHead(429); res.end(JSON.stringify({ error: 'Too many requests. Try again in a few minutes.' })); return; }
         const result = await handleRequest(data);
         res.writeHead(result.status);
         res.end(JSON.stringify(result.body));
+        return;
+      }
+
+      // Anonymous usage counting
+      if (path === '/event' && req.method === 'POST') {
+        if (rateLimited('event:' + clientIp(req), 200, 10 * 60 * 1000)) { res.writeHead(429); res.end(JSON.stringify({ error: 'Too many events' })); return; }
+        const saved = await saveEvent(data);
+        res.writeHead(saved ? 200 : 400);
+        res.end(JSON.stringify({ ok: saved }));
+        return;
+      }
+
+      // Recent confirmations of what stores have, newest first
+      if (path === '/stock' && req.method === 'GET') {
+        const stock = await supabase('GET', `store_stock?select=store_id,type,item,in_stock,price,source,checked_at&checked_at=gte.${daysAgo(STOCK_DAYS)}&order=checked_at.desc&limit=3000`);
+        res.writeHead(200);
+        res.end(JSON.stringify(stock));
+        return;
+      }
+
+      // Seasonal and national picks, plus what's popular here once enough people use it
+      if (path === '/hot' && req.method === 'GET') {
+        const hot = await whatsHot();
+        res.writeHead(200);
+        res.end(JSON.stringify(hot));
         return;
       }
 
