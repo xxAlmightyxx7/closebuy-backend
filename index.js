@@ -73,8 +73,10 @@ function rateLimited(key, max, windowMs) {
   hits.set(key, recent);
   return false;
 }
+// Render sits behind Cloudflare, which sets CF-Connecting-IP itself. The first
+// address in X-Forwarded-For can be made up by the visitor, so it's a fallback.
 function clientIp(req) {
-  return String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+  return String(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
 }
 
 // ── PRIVATE ACCESS ──
@@ -84,6 +86,27 @@ function hasAccess(req) {
   const want = crypto.createHash('sha256').update(String(process.env.ACCESS_CODE || '').trim()).digest();
   const got = crypto.createHash('sha256').update(String(req.headers['x-access-code'] || '').trim()).digest();
   return Boolean((process.env.ACCESS_CODE || '').trim()) && crypto.timingSafeEqual(want, got);
+}
+
+// Ten different wrong codes from one address and it has to wait, even if the
+// next code is right. Otherwise the limit wouldn't stop anyone guessing. The
+// site sends several requests per try, so the same wrong code counts once.
+const CODE_TRIES = 10;
+const CODE_WAIT = 10 * 60 * 1000;
+const wrongCodes = new Map(); // address -> Map(hash of the code -> when)
+function recentWrongCodes(ip) {
+  const tries = wrongCodes.get(ip);
+  if (!tries) return 0;
+  for (const [code, at] of tries) if (Date.now() - at >= CODE_WAIT) tries.delete(code);
+  if (!tries.size) wrongCodes.delete(ip);
+  return tries.size;
+}
+function noteWrongCode(ip, given) {
+  if (!wrongCodes.has(ip)) {
+    if (wrongCodes.size >= 5000) wrongCodes.delete(wrongCodes.keys().next().value); // oldest first
+    wrongCodes.set(ip, new Map());
+  }
+  wrongCodes.get(ip).set(crypto.createHash('sha256').update(given).digest('hex'), Date.now());
 }
 
 // ── TWILIO SMS ──
@@ -221,7 +244,7 @@ Rules:
 - If customer writes in Spanish → respond in Spanish
 - If customer writes in English → respond in English
 - ONLY reference stores from the list below. Never invent a store, address, phone number, hours, or exact distance
-- You do NOT have real-time distance or hours data. If asked, say you don't have that on file. The site doesn't show hours either
+- You do NOT have distances or opening hours. If asked, say so and tell them to open the store's page on this site, which shows distance, and hours for the stores we have them for. Never say a store is open or closed
 - You cannot send requests, texts or calls yourself, so never offer to
 - This site is a private test and stores are not being contacted yet. Never tell anyone to call or visit a store; if they want to confirm an item, say that isn't switched on yet
 - You match stores by category only. Never say a store has an item in stock
@@ -235,7 +258,12 @@ Active stores (name — category, city, language):
 async function handleChat(sessionId, userMessage) {
   let history = [];
   try {
-    history = await supabase('GET', `conversations?session_id=eq.${encodeURIComponent(sessionId)}&order=created_at.asc&limit=20`);
+    // The newest 20 messages, put back in the order they were said.
+    history = await supabase('GET', `conversations?session_id=eq.${encodeURIComponent(sessionId)}&order=created_at.desc&limit=20`);
+    if (Array.isArray(history)) {
+      history.reverse();
+      while (history[0]?.role === 'assistant') history.shift(); // a chat has to open with the shopper
+    }
   } catch (e) {
     console.error('handleChat: failed to load history', e.message);
   }
@@ -423,11 +451,17 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      const ip = clientIp(req);
+      if (recentWrongCodes(ip) >= CODE_TRIES) {
+        res.writeHead(429);
+        res.end(JSON.stringify({ error: 'Too many tries. Wait 10 minutes.' }));
+        return;
+      }
       if (!hasAccess(req)) {
-        const ip = clientIp(req);
-        const tooMany = req.headers['x-access-code'] ? rateLimited('code:' + ip, 10, 10 * 60 * 1000) : false;
-        res.writeHead(tooMany ? 429 : 401);
-        res.end(JSON.stringify({ error: tooMany ? 'Too many tries. Wait 10 minutes.' : 'Access code needed' }));
+        const given = String(req.headers['x-access-code'] || '').trim();
+        if (given) noteWrongCode(ip, given);
+        res.writeHead(401);
+        res.end(JSON.stringify({ error: 'Access code needed' }));
         return;
       }
 
